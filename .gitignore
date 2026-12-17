@@ -3,10 +3,13 @@
 *.pyc
 *.aux
 *.yaml
+!zipnerf_garden.yaml
 *.mp4
 *.txt
+!/CMakeLists.txt
 *.egg
 *.so
+*.pyd
 *.bin
 *.egg-info
 *.ipynb
@@ -20,5 +23,7 @@ dist/
 backup/
 .cache/
 .pytest_cache/
+.ruff_cache/
+runs/
 imgui.ini
 __pycache__/

@@ -31,6 +31,10 @@ namespace zipnerf::optimizer {
         int level;
     };
 
+    struct BiasCorrection {
+        float first, second;
+    };
+
     struct StepParams {
         Buffer buffers[max_buffers];
         Range ranges[max_ranges];
@@ -38,23 +42,30 @@ namespace zipnerf::optimizer {
         double level_inv_sizes[max_levels];
         int n_ranges, n_levels;
         int64_t n_groups;
-        float lr, beta1, beta2, eps, bias_correction1, bias_correction2;
+        float lr, beta1, beta2, eps;
+        BiasCorrection correction, grid_correction;
         double max_value_sq;
     };
 
-    __device__ inline float adam_update(float& p, float& g, float& m, float& v, const float inv_grad_scale, const float reg_weight, const StepParams& params) {
+    __device__ inline float adam_update(float& p, float& g, float& m, float& v, const float inv_grad_scale,
+                                        const float reg_weight, const StepParams& params, const BiasCorrection correction) {
         g = g * inv_grad_scale + reg_weight * p;
         // jnp.nan_to_num semantics
         g = isnan(g) ? 0.0f : fminf(fmaxf(g, -FLT_MAX), FLT_MAX);
         m = params.beta1 * m + (1.0f - params.beta1) * g;
         v = params.beta2 * v + (1.0f - params.beta2) * g * g;
-        p -= params.lr * (m / params.bias_correction1) / (sqrtf(v / params.bias_correction2) + params.eps);
+        p -= params.lr * (m / correction.first) / (sqrtf(v / correction.second) + params.eps);
         g = 0.0f;
         return p * p;
     }
 
+    // Keep the ordinary dense update free of per-range clock selection, and omit
+    // all grid reductions and synchronization when stepping only non-grid buffers.
+    enum class Update { Dense, SeparateClocks, MlpOnly };
+
     // grid-stride loop over groups of four parameters of all buffers; per-level sums of squares are accumulated in
     // registers (a thread's range only increases) and the last block reduces them into the magnitudes and the regularizer
+    template <Update mode>
     __global__ void adam_step_kernel(
         const StepParams params,
         double* __restrict__ level_sums,
@@ -62,32 +73,38 @@ namespace zipnerf::optimizer {
         float* __restrict__ magnitudes,
         float* __restrict__ regularization)
     {
+        constexpr bool with_grid = mode != Update::MlpOnly;
         __shared__ float block_sums[max_levels];
         __shared__ bool last_block;
-        for (int level = threadIdx.x; level < params.n_levels; level += blockDim.x) block_sums[level] = 0.0f;
-        __syncthreads();
+        if constexpr (with_grid) {
+            for (int level = threadIdx.x; level < params.n_levels; level += blockDim.x) block_sums[level] = 0.0f;
+            __syncthreads();
+        }
         int range_idx = 0;
         float range_sum = 0.0f;
         for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < params.n_groups; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
             if (idx >= params.ranges[range_idx].end) {
-                if (params.ranges[range_idx].level >= 0) atomicAdd(&block_sums[params.ranges[range_idx].level], range_sum);
+                if (with_grid && params.ranges[range_idx].level >= 0) atomicAdd(&block_sums[params.ranges[range_idx].level], range_sum);
                 range_sum = 0.0f;
                 while (idx >= params.ranges[range_idx].end) range_idx++;
             }
             const Range& range = params.ranges[range_idx];
             const Buffer& buffer = params.buffers[range.buffer];
-            const float reg_weight = range.level >= 0 ? params.level_reg_weights[range.level] : 0.0f;
+            const float reg_weight = with_grid && range.level >= 0 ? params.level_reg_weights[range.level] : 0.0f;
+            const BiasCorrection correction = mode == Update::SeparateClocks && range.level >= 0
+                ? params.grid_correction : params.correction;
             const int64_t i = idx - buffer.start;
             float4 p = buffer.param[i], g = buffer.grad[i], m = buffer.exp_avg[i], v = buffer.exp_avg_sq[i];
-            range_sum += adam_update(p.x, g.x, m.x, v.x, buffer.inv_grad_scale, reg_weight, params);
-            range_sum += adam_update(p.y, g.y, m.y, v.y, buffer.inv_grad_scale, reg_weight, params);
-            range_sum += adam_update(p.z, g.z, m.z, v.z, buffer.inv_grad_scale, reg_weight, params);
-            range_sum += adam_update(p.w, g.w, m.w, v.w, buffer.inv_grad_scale, reg_weight, params);
+            range_sum += adam_update(p.x, g.x, m.x, v.x, buffer.inv_grad_scale, reg_weight, params, correction);
+            range_sum += adam_update(p.y, g.y, m.y, v.y, buffer.inv_grad_scale, reg_weight, params, correction);
+            range_sum += adam_update(p.z, g.z, m.z, v.z, buffer.inv_grad_scale, reg_weight, params, correction);
+            range_sum += adam_update(p.w, g.w, m.w, v.w, buffer.inv_grad_scale, reg_weight, params, correction);
             buffer.param[i] = p;
             buffer.grad[i] = g;
             buffer.exp_avg[i] = m;
             buffer.exp_avg_sq[i] = v;
         }
+        if constexpr (!with_grid) return;
         if (range_idx < params.n_ranges && params.ranges[range_idx].level >= 0) atomicAdd(&block_sums[params.ranges[range_idx].level], range_sum);
         __syncthreads();
         for (int level = threadIdx.x; level < params.n_levels; level += blockDim.x) {
@@ -165,17 +182,25 @@ namespace zipnerf::optimizer {
         cudaDeviceGetAttribute(&m_n_sms, cudaDevAttrMultiProcessorCount, device);
     }
 
-    void Adam::step(const double lr) {
-        m_step++;
+    void Adam::step(const double lr, const bool update_grid) {
+        const int64_t window = m_pending_grid_steps + 1;
+        ++m_step;
+        if (m_n_levels) {
+            if (update_grid) ++m_grid_step;
+            m_pending_grid_steps = update_grid ? 0 : window;
+        }
+
         StepParams params{};
         int64_t n_groups = 0;
         int level = 0;
         for (size_t buffer = 0; buffer < m_params.size(); buffer++) {
+            const auto& offsets = m_level_offsets[buffer];
+            if (!update_grid && !offsets.empty()) continue;
+            const double scale = offsets.empty() ? m_grad_scales[buffer] : m_grad_scales[buffer] * window;
             params.buffers[buffer] = {
                 reinterpret_cast<float4*>(m_params[buffer].data_ptr<float>()), reinterpret_cast<float4*>(m_grads[buffer].data_ptr<float>()),
                 reinterpret_cast<float4*>(m_exp_avgs[buffer].data_ptr<float>()), reinterpret_cast<float4*>(m_exp_avg_sqs[buffer].data_ptr<float>()),
-                n_groups, static_cast<float>(1.0 / m_grad_scales[buffer])};
-            const std::vector<int64_t>& offsets = m_level_offsets[buffer];
+                n_groups, static_cast<float>(1.0 / scale)};
             if (offsets.empty()) {
                 params.ranges[params.n_ranges++] = {n_groups + m_params[buffer].numel() / 4, static_cast<int>(buffer), -1};
             }
@@ -187,19 +212,38 @@ namespace zipnerf::optimizer {
             }
             n_groups += m_params[buffer].numel() / 4;
         }
-        params.n_levels = m_n_levels;
+        if (n_groups == 0) return;  // e.g. a deferred grid-only optimizer
+        params.n_levels = level;
         params.n_groups = n_groups;
         params.lr = static_cast<float>(lr);
         params.beta1 = m_beta1;
         params.beta2 = m_beta2;
         params.eps = m_eps;
-        params.bias_correction1 = static_cast<float>(1.0 - std::pow(static_cast<double>(m_beta1), static_cast<double>(m_step)));
-        params.bias_correction2 = static_cast<float>(1.0 - std::pow(static_cast<double>(m_beta2), static_cast<double>(m_step)));
-        params.max_value_sq = m_max_value * m_max_value;
-        const int64_t n_blocks = std::min<int64_t>((n_groups + block_size - 1) / block_size, static_cast<int64_t>(m_n_sms) * blocks_per_sm);
-        adam_step_kernel<<<static_cast<unsigned int>(n_blocks), block_size, 0, c10::cuda::getCurrentCUDAStream()>>>(
-            params, m_level_sums.data_ptr<double>(), reinterpret_cast<unsigned int*>(m_counter.data_ptr<int>()),
-            m_magnitudes.data_ptr<float>(), m_regularization.data_ptr<float>());
+        const auto correction = [this](int64_t step) -> BiasCorrection {
+            return {
+                static_cast<float>(1.0 - std::pow(static_cast<double>(m_beta1), static_cast<double>(step))),
+                static_cast<float>(1.0 - std::pow(static_cast<double>(m_beta2), static_cast<double>(step)))};
+        };
+        const bool with_mlp = params.n_ranges > params.n_levels;
+        params.correction = correction(with_mlp ? m_step : m_grid_step);
+        const auto blocks = static_cast<unsigned int>(std::min<int64_t>(
+            (n_groups + block_size - 1) / block_size, static_cast<int64_t>(m_n_sms) * blocks_per_sm));
+        const auto stream = c10::cuda::getCurrentCUDAStream();
+        if (!params.n_levels) {
+            adam_step_kernel<Update::MlpOnly><<<blocks, block_size, 0, stream>>>(params, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            params.max_value_sq = m_max_value * m_max_value;
+            auto* sums = m_level_sums.data_ptr<double>();
+            auto* counter = reinterpret_cast<unsigned int*>(m_counter.data_ptr<int>());
+            auto* magnitudes = m_magnitudes.data_ptr<float>();
+            auto* regularization = m_regularization.data_ptr<float>();
+            if (with_mlp && m_grid_step != m_step) {
+                params.grid_correction = correction(m_grid_step);
+                adam_step_kernel<Update::SeparateClocks><<<blocks, block_size, 0, stream>>>(params, sums, counter, magnitudes, regularization);
+            } else {
+                adam_step_kernel<Update::Dense><<<blocks, block_size, 0, stream>>>(params, sums, counter, magnitudes, regularization);
+            }
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 

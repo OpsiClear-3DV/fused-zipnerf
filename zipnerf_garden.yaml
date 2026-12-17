@@ -71,6 +71,7 @@ TRAINING:
         FPS_ROLLING_AVERAGE_SIZE: 100
         MAX_RENDERS_BETWEEN_GUI_UPDATES: 2
     BATCH_SIZE: 65_536  # paper setting; the official single-GPU config uses 8192 rays, 200k iterations, and 8x lower learning rates
+    GRID_UPDATE_PERIOD: 1  # batches per grid Adam update; MLPs update every batch
     ANNEAL_SLOPE: 10.0  # slope of the annealing of the proposal weights used for resampling
     LEARNING_RATE:
         INIT: 0.01

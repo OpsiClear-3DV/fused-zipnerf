@@ -36,6 +36,38 @@ namespace zipnerf::sampling {
         return expf(fminf(raw - 1.0f, max_density_exponent));
     }
 
+    // Reverse diffusion only across well-supported edges. Each edge moves at most
+    // a quarter of the smaller mass toward the larger, so even a two-sided donor
+    // retains half its mass. Carry the previous flux to update simultaneously
+    // without a second buffer. Inference can use the weights themselves as p.
+    __device__ __forceinline__ void refine_weights(
+        const float* s, const float* w, const int n, const int passes, float* p)
+    {
+        #pragma unroll
+        for (int i = 0; i < n; i++) p[i] = s[i + 1] > s[i] ? w[i] : 0.0f;
+        #pragma unroll 1
+        for (int pass = 0; pass < passes; pass++) {
+            float peak = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < n; i++) peak = fmaxf(peak, p[i]);
+            const float threshold = fmaxf(tiny, peak * 0.0625f);
+            float left = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < n - 1; i++) {
+                const float a = p[i], b = p[i + 1];
+                const float support = fminf(a, b);
+                float right = 0.0f;
+                if (support >= threshold) {
+                    const float limit = 0.25f * support;
+                    right = fminf(limit, fmaxf(-limit, 0.125f * (a - b)));
+                }
+                p[i] = (a - left) + right;
+                left = right;
+            }
+            p[n - 1] -= left;
+        }
+    }
+
     // samples n_out intervals from the step function (t, softmax(anneal * log(w))) of n bins; jitter < 0 selects the
     // deterministic centered pattern
     __device__ inline void sample_intervals(const float* t, const float* w, const int n, const float anneal, const int n_out, const float jitter, float* s_out) {

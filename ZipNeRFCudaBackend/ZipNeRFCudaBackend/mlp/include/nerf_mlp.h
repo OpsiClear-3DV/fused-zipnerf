@@ -1,7 +1,8 @@
 #pragma once
 
-#include <torch/extension.h>
+#include <torch/types.h>
 
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -47,15 +48,33 @@ namespace zipnerf::mlp {
         int64_t n_features() const { return m_layout.n_features; }
         int64_t n_inputs() const { return m_layout.n_inputs; }
 
+        // Fuse inference layers for supported batches; enabled automatically on SM120.
+        // Other shapes and training use the cuBLASLt chain.
+        bool fused_inference() const { return m_fused_inference; }
+        void set_fused_inference(bool enabled) { m_fused_inference = enabled; }
+
+        // Read direction encodings once per ray instead of materializing one copy per sample.
+        bool ray_input_inference() const { return m_ray_input_inference; }
+        void set_ray_input_inference(bool enabled) { m_ray_input_inference = enabled; }
+        bool can_forward_rays(int64_t n_samples) const;
+
         // folds the fp32 parameters into the packed fp16 weights
         torch::Tensor pack(const torch::Tensor& params) const;
 
-        // returns the fp16 outputs and the context of the backward (relu masks are only stored when training)
+        // Reorder only the three view matrices for SM120 per-ray inference.
+        // Returns nullopt when disabled or unsupported. Pair with the unchanged packed tensor.
+        std::optional<torch::Tensor> pack_view_weights(const torch::Tensor& packed) const;
+
+        // Returns the fp16 outputs and backward context (inference context may be empty).
+        // With n_intervals > 0, inputs contains one encoded direction row per ray;
+        // can_forward_rays must be true, and this mode is only supported for inference.
         std::tuple<torch::Tensor, std::vector<torch::Tensor>> forward(
             const torch::Tensor& features,
             torch::Tensor& inputs,
             const torch::Tensor& packed,
-            bool training) const;
+            bool training,
+            int64_t n_intervals = 0,
+            const std::optional<torch::Tensor>& view_weights = std::nullopt) const;
 
         // backward from the (scaled) fp16 output gradient: accumulates the (equally scaled) gradients of the fp32
         // parameters into grad_params and returns the fp16 feature gradient
@@ -68,7 +87,15 @@ namespace zipnerf::mlp {
             torch::Tensor& grad_params) const;
 
     private:
+        bool ray_inputs_enabled() const;
+
         Layout m_layout;
+        int m_device;
+        int m_compact_blocks = 0;
+        bool m_fused_inference = false;
+        bool m_ray_input_inference = true;
+        bool m_supports_fused;
+        bool m_supports_view_weights = false;
     };
 
 }

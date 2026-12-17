@@ -45,7 +45,9 @@ namespace zipnerf::runtime {
         check_nvrtc(nvrtcGetSupportedArchs(archs.data()), "nvrtcGetSupportedArchs");
         const bool is_cubin = std::find(archs.begin(), archs.end(), device_arch) != archs.end();
         const int arch = is_cubin ? device_arch : *std::max_element(archs.begin(), archs.end());
-        const std::string arch_option = (is_cubin ? "--gpu-architecture=sm_" : "--gpu-architecture=compute_") + std::to_string(arch);
+        // E2M1 pair conversion needs the architecture-specific target. Keep portable PTX for newer devices.
+        const std::string arch_option = (is_cubin ? "--gpu-architecture=sm_" : "--gpu-architecture=compute_")
+                                      + std::to_string(arch) + (is_cubin && arch == 120 ? "a" : "");
         const char* options[] = {arch_option.c_str(), "-std=c++17", "--use_fast_math"};
         int nvrtc_major, nvrtc_minor;
         check_nvrtc(nvrtcVersion(&nvrtc_major, &nvrtc_minor), "nvrtcVersion");

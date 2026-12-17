@@ -2,5 +2,6 @@
 requires = [
     "setuptools",
     "torch",
+    "nanobind>=2.5",
 ]
 build-backend = "setuptools.build_meta"

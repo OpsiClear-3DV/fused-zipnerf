@@ -1,12 +1,184 @@
 # Fused Zip-NeRF
+
 ![PyTorch](https://img.shields.io/badge/-PyTorch-EE4C2C?logo=PyTorch&logoColor=white)&nbsp;
 ![CUDA](https://img.shields.io/badge/-CUDA-76B900?logo=NVIDIA&logoColor=white)&nbsp;
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-__A fully fused CUDA implementation of [Zip-NeRF](https://jonbarron.info/zipnerf/) that reaches the quality of the official implementation while training approximately 6-7x and rendering approximately 10x faster.__
+Fused Zip-NeRF trains and renders [Zip-NeRF](https://jonbarron.info/zipnerf/) with custom CUDA kernels and C++17.
 
-This project reimplements the following paper, closely following its official JAX implementation
-([camp_zipnerf](https://github.com/jonbarron/camp_zipnerf)). Consider a citation when applicable.
+It gives you two ways to run:
+- **Standalone Windows app**: Train, evaluate, and view scenes in Direct3D 12 without Python.
+- **NeRFICG Python extension**: Build the nanobind module for [NeRFICG](https://github.com/nerficg-project/nerficg) training and evaluation scripts.
+
+On an RTX 5090 at 1297×840 (Mip-NeRF 360 Garden), the fast preset renders at **262–314 FPS** in the live Direct3D 12 viewer.
+
+## Performance
+
+All measurements below use the Mip-NeRF 360 Garden scene (`images_4`, 1297×840, every 8th image held out) on an NVIDIA RTX 5090.
+
+| Configuration | Mean PSNR | Frame time | Throughput | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Default Zip-NeRF (256-wide, 64/64/32, 6-tap) | 28.22 dB | ~300 ms | ~3.3 FPS | Original PyTorch/CUDA baseline |
+| Fused 256-wide (SM120 MLP, 25k steps) | 28.71 dB | ~125.6 ms | ~8.0 FPS | Native evaluation |
+| Balanced refinement (768 full-stride tiles) | 27.57 dB | 4.18 ms | 239.3 FPS | 64-wide student + 128-wide teacher |
+| Fast Garden preset (`teacher_samples` 64/64/16) | 27.54 dB | 3.27 ms | 305.8 FPS | 24 views × 20 rounds (`refine-tiles 640`, stride 4) |
+| Live Direct3D 12 viewer (`launch_garden.cmd`) | — | 3.18–3.81 ms | 262–314 FPS | Render FPS and DX swap-chain FPS across 24 views |
+| Distilled 64-wide student (no teacher tiles) | 27.52 dB | 3.13 ms | 319.6 FPS | Standalone student only (`36/36/16`, tile 4) |
+
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `native/` | Standalone C++17 trainer, evaluator, Direct3D 12 viewer, and Windows `.cmd` scripts |
+| `ZipNeRFCudaBackend/` | Pure C++/CUDA kernels (`featurization`, `mlp`, `optimizer`, `pipeline`, `runtime`, `sampling`) and `torch_bindings/` |
+| `Model.py`, `Renderer.py`, `Trainer.py`, `Loss.py`, `utils.py` | NeRFICG Python method wrapper |
+| `zipnerf_garden.yaml` | Default NeRFICG training config for Garden |
+| `CMakeLists.txt` | CMake build file for `zipnerf.exe` |
+| [`docs/native-cli.md`](docs/native-cli.md) | Complete CLI option reference for `zipnerf.exe` |
+| [`docs/instant-ngp-plan.md`](docs/instant-ngp-plan.md) | Implementation plan for an Instant-NGP mode on this backend |
+
+## Standalone Windows app
+
+### Requirements
+
+- Windows 10 or 11 (x64)
+- Visual Studio 2022 with x64 C++ tools, CMake, and Ninja
+- CUDA Toolkit 12.8 or newer (CUDA 13.0 recommended for RTX 5090 / SM120)
+- CUDA-enabled x64 LibTorch SDK
+- NVIDIA GPU (SM120 / Blackwell is required for FP4 grids, Tensor Core proposals, and fused SM120 MLP inference)
+
+### Build the app
+
+Open an x64 Native Tools Command Prompt at the repository root. Set `TORCH_ROOT` to your LibTorch folder, then run the build script:
+
+```bat
+set "TORCH_ROOT=C:\sdk\libtorch"
+native\build.cmd
+native\run.cmd --help
+```
+
+The build places `zipnerf.exe` in `build\native\`. Always run `native\run.cmd` from the repository root so it can find the NVRTC kernel sources.
+
+### Run the live Direct3D 12 viewer
+
+Point `--data` at a Mip-NeRF 360 Garden folder that contains `images_4` and `sparse\0`. Every 8th image is held out for testing.
+
+```bat
+native\run.cmd --viewer --data C:\data\garden --checkpoint C:\models\field.pt --views 0
+```
+
+The viewer requires Direct3D 12 on the same GPU as CUDA. It passes rendered frames directly from CUDA to Direct3D 12 without host readback.
+
+| Input | Action |
+| --- | --- |
+| Left drag | Orbit camera |
+| Right drag | Pan camera |
+| Mouse wheel | Zoom camera |
+| Arrow keys or `0`–`9` | Select a held-out test view |
+| `R` | Reset to the current test view |
+| `Space` | Pause or resume continuous rendering |
+| `F` | Show or hide the FPS overlay |
+| `Esc` | Close the viewer |
+
+When the FPS overlay is visible:
+- **FPS** shows completed neural frames per second.
+- **DX** shows frames per second accepted by the swap chain (your display or Remote Desktop can show fewer).
+- **Render** shows GPU render time in milliseconds up to color packing.
+
+Pause the viewer (`Space`) or close it before you run a speed benchmark.
+
+### Run the fast Garden preset
+
+Checkpoints and datasets are not included in this repository. To launch the fast Garden preset with selective refinement, set three environment variables and run `native\launch_garden.cmd`:
+
+```bat
+set "TORCH_ROOT=C:\sdk\libtorch"
+set "GARDEN_DATA=C:\data\garden"
+set "GARDEN_FIELD=C:\models\garden_width64.pt"
+set "GARDEN_TEACHER=C:\models\garden_width128.pt"
+native\launch_garden.cmd
+```
+
+This preset uses a width-64 student (`--tile 4`, `--warp-resample`, `--allocate 8 1 2`, `--checkerboard`, `--tensor-proposals`) and refines 640 4×4 blocks per frame with a width-128 teacher at stride 4.
+
+### Evaluate a checkpoint
+
+Use `--output` to evaluate PSNR and render speed on held-out views:
+
+```bat
+native\run.cmd --data C:\data\garden --checkpoint C:\models\field.pt --output runs\eval --views 0 8 16 --timing-views 0 8 16 --rounds 10
+```
+
+`--views` selects test views for image quality (default: all). `--timing-views` and `--rounds` control speed tests separately. Results are written to `results.json` inside `--output`.
+
+### Train and distill a model
+
+To train a model from photos, set `--init-width` (`64`, `128`, or `256`) and repeat `--train STEPS LR` for each learning-rate phase:
+
+```bat
+native\run.cmd --data C:\data\garden --init-width 256 --output runs\full --train 20000 0.01 --train 5000 0.001
+```
+
+Training saves `field.pt` in `--output`. To distill a smaller student from a frozen teacher checkpoint, pass `--teacher`:
+
+```bat
+native\run.cmd --data C:\data\garden --init-width 128 --teacher runs\full\field.pt --output runs\student --samples 32 32 32 --train 25000 0.001
+```
+
+To train a fast width-64 student for tiled evaluation, use `--fit-tile` with an existing checkpoint. See [`docs/native-cli.md`](docs/native-cli.md) for all training, quantization, resampling, and refinement flags.
+
+## Optional Python integration (NeRFICG)
+
+You can also use the CUDA backend as a PyTorch extension inside [NeRFICG](https://github.com/nerficg-project/nerficg).
+
+### Requirements
+
+- An NVIDIA GPU
+- CUDA Toolkit (12.8 or newer recommended) and a C++17 compiler
+- A working [NeRFICG](https://github.com/nerficg-project/nerficg) Conda/Python environment with PyTorch
+
+### Install
+
+Clone this repository into `src/Methods/ZipNeRF` inside your NeRFICG checkout:
+
+```shell
+git clone https://github.com/OpsiClear-3DV/fused-zipnerf.git src/Methods/ZipNeRF
+```
+
+Install `nanobind` into the same environment as PyTorch, then build the extension:
+
+```shell
+python -m pip install "nanobind>=2.5"
+python ./scripts/install.py -m ZipNeRF
+```
+
+If the NeRFICG installer stops while resolving dependencies, run `python ./scripts/install.py -m ZipNeRF` again.
+
+If you modify C++ or CUDA source files under `ZipNeRFCudaBackend/`, run `install.py` again to rebuild the extension. Changes to NVRTC files under `ZipNeRFCudaBackend/ZipNeRFCudaBackend/featurization/rtc/` recompile automatically at runtime and cache under `ZipNeRFCudaBackend/rtc/cache`.
+
+### Train with NeRFICG
+
+Run training with the included [`zipnerf_garden.yaml`](zipnerf_garden.yaml) config:
+
+```shell
+python ./scripts/train.py -c src/Methods/ZipNeRF/zipnerf_garden.yaml
+```
+
+This config uses the paper batch size of 65,536 rays for 25,000 steps. After training, use NeRFICG `inference.py` to compute metrics or measure FPS.
+
+## How the CUDA pipeline works
+
+The backend replaces PyTorch autograd and `tiny-cuda-nn` with five fused stages:
+
+- **Ray generation (`sampling/`)**: Keeps all training images on the GPU and builds ray batches on the fly using counter-based hashes.
+- **Hash-grid featurization (`featurization/`)**: Compiles multisampled grid lookups with NVRTC (`rtc/`) and fuses the small proposal MLPs into the grid kernels in FP32.
+- **Final NeRF MLP (`mlp/`)**: Runs fused FP16 inference with FP32 accumulation on SM120 for 64-, 128-, and 256-wide models, reading direction encodings once per ray. Training uses FP16 cuBLASLt GEMMs.
+- **Compositing and losses (`sampling/`)**: Evaluates volume rendering, resampling, Charbonnier color loss, interlevel loss, and distortion loss in fused per-ray kernels.
+- **Optimizer (`optimizer/`)**: Updates all parameter buffers, grid regularization, and scale feature magnitudes in a single Adam kernel launch.
+
+## Citation and license
+
+This repository builds on [fhahlbohm/fused-zipnerf](https://github.com/fhahlbohm/fused-zipnerf) and implements the ICCV 2023 Zip-NeRF paper ([camp_zipnerf](https://github.com/jonbarron/camp_zipnerf)).
 
 ```bibtex
 @inproceedings{barron2023zipnerf,
@@ -20,103 +192,4 @@ This project reimplements the following paper, closely following its official JA
 }
 ```
 
-
-## Overview
-
-Zip-NeRF combines the multisampled, anti-aliased ray model of [Mip-NeRF 360](https://jonbarron.info/mipnerf360/) with
-the multiresolution hash grids of [Instant-NGP](https://nvlabs.github.io/instant-ngp/). Each ray is sampled by two
-proposal levels and a final NeRF level, each with its own hash grid. This implementation replaces the official
-JAX/autograd pipeline with hand-written CUDA kernels and analytic gradients, without tiny-cuda-nn or PyTorch autograd:
-
-- **Ray generation** (`sampling/`): the pixels of all training views live on the GPU, and the rays of each batch are
-  generated on the fly. All random numbers (pixel selection, sampling jitter, multisampling patterns, background colors)
-  are counter-based hashes of the iteration's seed, so no kernel stores or reads them.
-- **Featurization** (`featurization/`): the multisampled hash grid lookups (hexagonal multisampling of conical
-  frustums, scene contraction, and feature downweighting) run in runtime-compiled kernels (NVRTC) with the grid layout
-  baked in as constants. The small proposal MLPs are fused into these kernels in fp32, in the forward as well as in the
-  backward pass.
-- **NeRF MLP** (`mlp/`): a chain of fp16 cuBLASLt GEMMs with fused bias and ReLU epilogues. The bottleneck only feeds
-  linear layers and is therefore folded into their weights.
-- **Losses** (`sampling/`): compositing, resampling, and all losses (Charbonnier data loss, interlevel losses with
-  blurred resampling, and distortion loss) are computed together with their gradients in fused per-ray kernels.
-- **Optimizer** (`optimizer/`): a single-launch Adam over all parameter buffers that also applies the grid
-  regularizer and updates the magnitudes of the hash grids' scale features.
-
-Inference uses the same kernels with deterministic sampling. Rays are processed in Morton order and each warp handles
-the same interval of 32 neighboring rays, so their grid lookups mostly hit the same cache lines.
-
-
-## Installation
-
-This method is provided as an extension to [NeRFICG](https://github.com/nerficg-project), a radiance field and
-view synthesis framework.
-
-### Requirements
-
-- An NVIDIA GPU
-- Linux or Windows (Windows builds should work but are untested)
-- A recent CUDA SDK ([CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive) recommended) and a compatible C++ compiler
-- [Anaconda / Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/install) installed
-
-### Setup
-
-As a preparatory step, the [NeRFICG framework](https://github.com/nerficg-project/nerficg) needs to be set up.
-Please follow the instructions in its README to set up a compatible Conda environment.
-
-Now add Zip-NeRF as an additional method by cloning this repository into `src/Methods/ZipNeRF`:
-```shell
-# HTTPS
-git clone https://github.com/fhahlbohm/fused-zipnerf.git src/Methods/ZipNeRF
-```
-or
-```shell
-# SSH
-git clone git@github.com:fhahlbohm/fused-zipnerf.git src/Methods/ZipNeRF
-```
-
-Next, install all method-specific dependencies and CUDA extensions using:
-```shell
-python ./scripts/install.py -m ZipNeRF
-```
-
-_Note: The framework determines on-the-fly what extra modules need to be installed. Sometimes this causes unnecessary errors/warnings that can interrupt the installation process. In this case, first try to rerun the command before investigating the error in detail._
-
-The featurization kernels are compiled at runtime from the sources in this repository on first use and cached in
-`ZipNeRFCudaBackend/rtc/cache`. As the CUDA backend reads these sources from the repository, it cannot be used as a
-standalone PyTorch extension.
-
-
-## Usage
-
-The provided config [`zipnerf_garden.yaml`](zipnerf_garden.yaml) trains the garden scene of the Mip-NeRF 360 dataset:
-```shell
-python ./scripts/train.py -c src/Methods/ZipNeRF/zipnerf_garden.yaml
-```
-Afterwards, the NeRFICG script `inference.py` can provide quality metrics, FPS benchmarking, etc. as described in the
-[NeRFICG repository](https://github.com/nerficg-project/nerficg).
-
-The default settings follow the training protocol of the paper: batches of 65536 rays, 25k iterations, and learning
-rates from 1e-2 to 1e-3. The paper trained on 8 GPUs, the official code release instead provides a single-GPU config
-with batches of 8192 rays, 200k iterations, and 8x lower learning rates (1.25e-3 to 1.25e-4, 20k warmup iterations).
-As this implementation processes 65536 rays at once on a single GPU, the paper protocol is the faster option.
-
-The `MODEL` section defines the samples per level, the hash grids, and the MLP widths of the
-[official 360 config](https://github.com/jonbarron/camp_zipnerf/blob/main/configs/zipnerf/360.gin). In the `RENDERER` section, `RENDER_EXTRAS` additionally outputs the opacity and the depth during
-inference (off by default, as it slows down rendering). The depth is the expected depth as in the official code, or the
-median depth if `USE_MEDIAN_DEPTH` is enabled.
-
-
-## Results
-
-So far, we have only run limited tests. Garden scene of the Mip-NeRF 360 dataset (the dataset's pre-downscaled JPEGs in `images_4`, every 8th image held out for testing), default config:
-
-| | PSNR | SSIM |
-|---|---|---|
-| Zip-NeRF paper | 28.20 | 0.860 |
-| Official code release | 28.22 | 0.863 |
-| This implementation | 28.22 | 0.860 |
-
-All SSIM values use the SSIM implementation of the official code release (`dm_pix.ssim`).
-
-Training takes 35:47 min (about 10 GB VRAM) and rendering a 1297x840 test view takes about 300 ms on an RTX 5090. For
-comparison, the official implementation takes about 5 hours to train this scene and renders at 0.1-0.2 FPS on an RTX 4090.
+Released under the [MIT License](LICENSE).

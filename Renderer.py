@@ -1,41 +1,48 @@
 """ZipNeRF/Renderer.py"""
 
+from dataclasses import astuple
 from typing import Any
 
-import torch
-
 import Framework
+import torch
+from Cameras.Equirectangular import EquirectangularCamera
+from Cameras.Perspective import PerspectiveCamera
+from Cameras.utils import RadialTangentialDistortion
 from Datasets.utils import View
 from Methods.Base.Model import BaseModel
 from Methods.Base.Renderer import BaseRenderer
 from Methods.ZipNeRF.Model import ZipNeRFModel
 from Methods.ZipNeRF.utils import pixel_radius
-from Methods.ZipNeRF.ZipNeRFCudaBackend import Featurizer, NerfMlp, view_rays, composite_and_resample, composite_final
+from Methods.ZipNeRF.ZipNeRFCudaBackend import native
 from Visual.utils import apply_color_map
 
 
 @Framework.Configurable.configure(
     RAY_BATCH_SIZE=65_536,
+    TENSOR_PROPOSALS=False,  # opt into Tensor Core proposal density inference where supported
+    PROPOSAL_TILE=1,  # image-only proposal stride (1 off, 2–8 share one distribution per tile)
+    INTERPOLATE_PROPOSALS=False,  # interpolate neighboring tile quantiles instead of using the nearest tile
+    RECURRENT_GROUP=0,  # 0 disables feedback; otherwise refine one ray per Morton group
+    RECURRENT_SPLITS=2,  # child intervals replacing one selected interval
+    RECURRENT_CRITERION=0,  # 0: opacity uncertainty, 1: color contrast, 2: uniform ray control
     RENDER_EXTRAS=False,  # if True, inference also outputs the opacity and the depth
     USE_MEDIAN_DEPTH=False,  # if True, the depth is the median depth instead of the expected depth
 )
 class ZipNeRFRenderer(BaseRenderer):
-    """Renders ZipNeRF with runtime-compiled featurization kernels and fp16 cuBLASLt GEMMs for the NeRF MLP."""
+    """Renders ZipNeRF with runtime-compiled grid kernels and fused fp16 inference, with a cuBLASLt training/fallback path."""
 
     def __init__(self, model: BaseModel) -> None:
         super().__init__(model, [ZipNeRFModel])
         self.pixel_order_key: tuple[int, int] | None = None
         self.pixel_order_indices: torch.Tensor | None = None
         self.packed_weights: torch.Tensor | None = None
+        self.packed_view_weights: torch.Tensor | None = None
+        self.packed_final_grid: torch.Tensor | None = None
         self.packed_iteration = -1
-        # the NeRF level's density MLP is part of the NeRF MLP
-        self.featurizers = [
-            Featurizer(level, grid.sizes, grid.level_entries, grid.n_features_per_level, self.model.MLP_DENSITY_WIDTH if level < len(self.model.grids) - 1 else 0)
-            for level, grid in enumerate(self.model.grids)
-        ]
-        self.nerf_mlp = NerfMlp(
-            self.model.grids[-1].n_output_features, self.model.MLP_DENSITY_WIDTH, self.model.MLP_BOTTLENECK_WIDTH, self.model.MLP_VIEW_WIDTH,
-            self.model.DIRECTION_ENCODING_DEGREE)
+        self.ray_direction_cache = None
+        self.background_cache = None
+        self.initial_interval_cache = None
+        self.featurizers, self.nerf_mlp = native.renderer_operators(self.model)
 
     def render_rays_training(
         self,
@@ -52,35 +59,21 @@ class ZipNeRFRenderer(BaseRenderer):
         anneal: float,
     ) -> dict[str, Any]:
         """Renders a ray batch for training, returning everything the backward needs."""
-        warp = self.model.ray_warp(near, far)
-        empty = torch.empty(0)
-        n_rays = origins.shape[0]
-        n_samples = self.model.N_SAMPLES
-        rays = (origins, directions, radii)
-        proposals = []
-        for level, featurizer in enumerate(self.featurizers[:-1]):
-            grid = self.model.grids[level]
-            proposal = {'sdist': sdist, 'tdist': tdist}
-            proposal['raw_density'] = torch.empty(n_rays, n_samples[level])
-            proposal['features'] = torch.empty(n_rays * n_samples[level], grid.n_output_features)
-            featurizer.forward(
-                *rays, tdist, seed, False, grid.table, scale_magnitudes[level], *self.model.proposal_mlp(level),
-                proposal['raw_density'], proposal['features'], empty, empty, empty)
-            proposal['weights'], sdist, tdist = composite_and_resample(
-                proposal['raw_density'], proposal['sdist'], proposal['tdist'], directions, anneal, n_samples[level + 1], seed, level + 1, warp)
-            proposals.append(proposal)
-        n_final = n_rays * n_samples[-1]
-        features = torch.empty(n_final, self.nerf_mlp.n_features, dtype=torch.half)
-        inputs = torch.empty(n_final, self.nerf_mlp.n_inputs, dtype=torch.half)
-        self.featurizers[-1].forward(
-            *rays, tdist, seed, False, self.model.grids[-1].table, scale_magnitudes[-1], empty, empty, empty, empty,
-            empty, empty, features, encoded_directions, inputs)
-        nerf_weights = self.nerf_mlp.pack(self.model.nerf_mlp_params)
-        outputs, context = self.nerf_mlp.forward(features, inputs, nerf_weights, True)
-        return {
-            'proposals': proposals, 'sdist': sdist, 'tdist': tdist, 'features': features, 'nerf_weights': nerf_weights,
-            'nerf_outputs': outputs, 'nerf_context': context,
-        }
+        return native.render_rays_training(
+            self, (origins, directions, radii, encoded_directions, sdist, tdist),
+            self.model.ray_warp(near, far), scale_magnitudes, seed, anneal)
+
+    @torch.no_grad()
+    def evaluate_rays_inference(
+        self,
+        rays: tuple[torch.Tensor, ...],
+        near: float,
+        far: float,
+        scale_magnitudes: list[torch.Tensor],
+        nerf_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns final MLP outputs and edges for independent rays, without image proposal tiling."""
+        return native.evaluate_rays_inference(self, rays, self.model.ray_warp(near, far), scale_magnitudes, nerf_weights)
 
     @torch.no_grad()
     def render_rays_inference(
@@ -96,80 +89,93 @@ class ZipNeRFRenderer(BaseRenderer):
         alpha: torch.Tensor,
         depth: torch.Tensor,
     ) -> None:
-        """Renders a ray batch for inference, writing to the rays' pixels of the image buffers (empty ones are skipped)."""
-        warp = self.model.ray_warp(near, far)
-        empty = torch.empty(0)
-        origins, directions, radii, encoded_directions, sdist, tdist = rays
-        n_rays = origins.shape[0]
-        n_samples = self.model.N_SAMPLES
-        for level, featurizer in enumerate(self.featurizers[:-1]):
-            raw_density = torch.empty(n_rays, n_samples[level])
-            featurizer.forward(
-                origins, directions, radii, tdist, -1, True, self.model.grids[level].table, scale_magnitudes[level], *self.model.proposal_mlp(level),
-                raw_density, empty, empty, empty, empty)
-            _, sdist, tdist = composite_and_resample(raw_density, sdist, tdist, directions, 1.0, n_samples[level + 1], -1, level + 1, warp)
-        n_final = n_rays * n_samples[-1]
-        features = torch.empty(n_final, self.nerf_mlp.n_features, dtype=torch.half)
-        inputs = torch.empty(n_final, self.nerf_mlp.n_inputs, dtype=torch.half)
-        self.featurizers[-1].forward(
-            origins, directions, radii, tdist, -1, True, self.model.grids[-1].table, scale_magnitudes[-1], empty, empty, empty, empty,
-            empty, empty, features, encoded_directions, inputs)
-        outputs, _ = self.nerf_mlp.forward(features, inputs, nerf_weights, False)
-        composite_final(outputs, tdist, directions, background, pixel_indices, rgb, alpha, depth, self.USE_MEDIAN_DEPTH)
+        """Renders independent rays without image proposal tiling, skipping empty image buffers."""
+        native.render_rays_inference(
+            self, rays, self.model.ray_warp(near, far), background, scale_magnitudes, nerf_weights,
+            pixel_indices, rgb, alpha, depth, self.USE_MEDIAN_DEPTH)
 
     def pixel_order(self, width: int, height: int) -> torch.Tensor:
         """Returns the pixel indices in Morton order, so that each ray batch covers compact image tiles."""
         if self.pixel_order_key != (width, height):
-            def spread(v: torch.Tensor) -> torch.Tensor:
-                for shift, mask in ((8, 0x00FF00FF), (4, 0x0F0F0F0F), (2, 0x33333333), (1, 0x55555555)):
-                    v = (v | (v << shift)) & mask
-                return v
-            y, x = torch.meshgrid(torch.arange(height), torch.arange(width), indexing='ij')
-            self.pixel_order_indices = (spread(x) | (spread(y) << 1)).flatten().argsort()
+            self.pixel_order_indices = native.pixel_order(width, height, self.model.nerf_mlp_params)
             self.pixel_order_key = (width, height)
         return self.pixel_order_indices
 
     def nerf_weights(self) -> torch.Tensor:
-        """Returns the packed NeRF MLP weights, repacking them only after training iterations."""
+        """Refresh inference weights together after a training iteration or checkpoint load."""
         if self.packed_iteration != self.model.num_iterations_trained:
-            self.packed_weights = self.nerf_mlp.pack(self.model.nerf_mlp_params)
+            self.packed_weights, self.packed_view_weights, self.packed_final_grid = native.pack_inference(self)
             self.packed_iteration = self.model.num_iterations_trained
         return self.packed_weights
+
+    @staticmethod
+    def ray_direction_key(camera) -> tuple | None:
+        """Keys the supported cameras by values, independently of GUI camera snapshots."""
+        if type(camera) is EquirectangularCamera:
+            return (type(camera), camera.width, camera.height)
+        if type(camera) is not PerspectiveCamera:
+            return None
+        distortion = camera.distortion
+        if distortion is not None and type(distortion) is not RadialTangentialDistortion:
+            return None
+        distortion_key = None if distortion is None else astuple(distortion)
+        return (type(camera), camera.width, camera.height, camera.focal_x, camera.focal_y,
+                camera.center_x, camera.center_y, distortion_key)
+
+    def local_ray_directions(self, camera) -> torch.Tensor:
+        key = self.ray_direction_key(camera)
+        if key is None:
+            return camera.compute_local_ray_directions()
+        if self.ray_direction_cache is None or self.ray_direction_cache[0] != key:
+            self.ray_direction_cache = (key, camera.compute_local_ray_directions(enable_cache=False))
+        return self.ray_direction_cache[1]
+
+    @staticmethod
+    def camera_pose(view, device: torch.device) -> torch.Tensor:
+        """Upload poses asynchronously; pinned allocation lifetime is tracked by PyTorch."""
+        if device.type != 'cuda' or not hasattr(view, 'c2w_numpy'):
+            return view.c2w[:3].contiguous()
+        host_pose = torch.empty((3, 4), dtype=torch.float32, device='cpu', pin_memory=True)
+        host_pose.copy_(torch.from_numpy(view.c2w_numpy[:3]))
+        return host_pose.to(device=device, non_blocking=True)
+
+    def background(self, camera, device: torch.device) -> torch.Tensor:
+        color = camera.shared_settings.background_color_numpy
+        key = (color.tobytes(), device)
+        if self.background_cache is None or self.background_cache[0] != key:
+            if device.type == 'cuda':
+                host_color = torch.empty(3, dtype=torch.float32, device='cpu', pin_memory=True)
+                host_color.copy_(torch.from_numpy(color))
+                value = host_color.to(device=device, non_blocking=True)
+            else:
+                value = torch.as_tensor(color, device=device)
+            self.background_cache = (key, value)
+        return self.background_cache[1]
+
+    def graph_inputs(self) -> tuple:
+        """Hold the cached allocations read by a graph even after a later eager render replaces them."""
+        return (self.pixel_order_indices, self.ray_direction_cache, self.background_cache,
+                self.packed_weights, self.packed_view_weights, self.packed_final_grid, self.initial_interval_cache)
 
     @torch.no_grad()
     def render_image(self, view: View, to_chw: bool = False, benchmark: bool = False) -> dict[str, torch.Tensor]:
         """Renders an image for a given view."""
         camera = view.camera
         order = self.pixel_order(camera.width, camera.height)
-        local_directions = camera.compute_local_ray_directions()
-        c2w = view.c2w[:3].contiguous()
+        local_directions = self.local_ray_directions(camera)
+        c2w = self.camera_pose(view, local_directions.device)
         radius = pixel_radius(camera)
         warp = self.model.ray_warp(camera.near_plane, camera.far_plane)
-        background = camera.background_color.to(local_directions.device)
-        scale_magnitudes, nerf_weights = self.model.level_scale_magnitudes(), self.nerf_weights()
-        n_pixels = camera.width * camera.height
-        empty = torch.empty(0)
-        outputs = {'rgb': torch.empty(n_pixels, 3)}
-        if self.RENDER_EXTRAS:
-            outputs |= {'alpha': torch.empty(n_pixels, 1), 'depth': torch.empty(n_pixels, 1)}
-        for start in range(0, n_pixels, self.RAY_BATCH_SIZE):
-            pixel_indices = order[start:start + self.RAY_BATCH_SIZE]
-            rays = view_rays(pixel_indices, local_directions, c2w, radius, self.model.DIRECTION_ENCODING_DEGREE, self.model.N_SAMPLES[0], warp)
-            self.render_rays_inference(
-                rays, camera.near_plane, camera.far_plane, background, scale_magnitudes, nerf_weights, pixel_indices,
-                outputs['rgb'], outputs.get('alpha', empty), outputs.get('depth', empty))
-        for key in outputs:
-            outputs[key] = outputs[key].reshape(camera.height, camera.width, -1)
-            if to_chw:
-                outputs[key] = outputs[key].permute(2, 0, 1)
-        return outputs
+        background = self.background(camera, local_directions.device)
+        self.nerf_weights()
+        return native.render_image(
+            self, order, local_directions, c2w, radius, warp, background, camera.width, camera.height,
+            self.RAY_BATCH_SIZE, self.RENDER_EXTRAS, self.USE_MEDIAN_DEPTH, to_chw)
 
     def postprocess_outputs(self, outputs: dict[str, torch.Tensor], *_) -> dict[str, torch.Tensor]:
         """Postprocesses the model outputs, returning tensors of shape 3xHxW."""
-        outputs_color = {'rgb': outputs['rgb'].clamp(0.0, 1.0)}
+        outputs_color = native.render_colors(outputs)
         if 'alpha' in outputs:
-            outputs_color |= {
-                'alpha': outputs['alpha'].expand_as(outputs['rgb']),
-                'depth': apply_color_map(color_map='SPECTRAL', image=outputs['depth'], mask=outputs['alpha'], interpolate=True),
-            }
+            outputs_color['depth'] = apply_color_map(
+                color_map='SPECTRAL', image=outputs['depth'], mask=outputs['alpha'], interpolate=True)
         return outputs_color
